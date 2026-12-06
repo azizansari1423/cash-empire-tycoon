@@ -96,12 +96,20 @@
 | receiptProcessor | RP-06a | Two receipts: G succeeds independently | PASS |
 | receiptProcessor | RP-06b | Two receipts: F retry also succeeds | PASS |
 | receiptProcessor | RP-06c | Total grants across both receipts = 2 | PASS |
-| receiptProcessor | RP-07a | Post-clearPlayer retry → granted | PASS |
-| receiptProcessor | RP-07b | grantFn NOT called after clearPlayer | PASS |
+| receiptProcessor | RP-07a-1 | Cross-session, failed save: new session result = granted | PASS |
+| receiptProcessor | RP-07a-2 | Cross-session, failed save: re-grant fires (reward lost) | PASS |
+| receiptProcessor | RP-07a-3 | Cross-session, failed save: total grants = 2 across sessions | PASS |
+| receiptProcessor | RP-07b-1 | Cross-session, succeeded save: new session result = granted | PASS |
+| receiptProcessor | RP-07b-2 | Cross-session, succeeded save: no re-grant | PASS |
+| receiptProcessor | RP-07c-1 | Cross-session, autosave captured in-memory data: result = granted | PASS |
+| receiptProcessor | RP-07c-2 | Cross-session, autosave: no re-grant (receipt durable via autosave) | PASS |
+| receiptProcessor | RP-07c-3 | Cross-session, autosave: cash value survived | PASS |
 | receiptProcessor | RP-08a | Post-resetState acknowledged without save | PASS |
 | receiptProcessor | RP-08b | grantFn not called post-resetState | PASS |
 
-**TOTAL: 83/83 PASS**
+**TOTAL: 89/89 PASS**
+
+Note: receiptProcessor tests validate the state machine against a simulated persistence boundary (in-process Lua table). They do not validate real Roblox DataStore behaviour. Studio validation remains separate.
 
 ---
 
@@ -156,8 +164,8 @@
 
 | Category | Tests | Passed | Failed | Blocked | Not Tested |
 |----------|-------|--------|--------|---------|-----------|
-| Lune unit tests | 83 | 83 | 0 | 0 | 0 |
+| Lune unit tests | 89 | 89 | 0 | 0 | 0 |
 | Studio DataStore tests | 44 | 0 | 0 | 44 | 0 |
 | Manual integration | 6 | 0 | 0 | 0 | 6 |
 | Multiplayer | 4 | 0 | 0 | 0 | 4 |
-| **TOTAL** | **137** | **83** | **0** | **44** | **10** |
+| **TOTAL** | **143** | **89** | **0** | **44** | **10** |

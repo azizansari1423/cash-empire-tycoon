@@ -82,7 +82,7 @@ if ($lune_test_exit -ne 0) {
 # -- Summary ------------------------------------------------------------------
 Write-Host "=== All local unit tests passed. ==="
 Write-Host ""
-Write-Host "Coverage: deepCopy (15), makeDefaultData (22), mergeWithDefaults (26), receiptProcessor (20) = 83 assertions"
+Write-Host "Coverage: deepCopy (15), makeDefaultData (22), mergeWithDefaults (26), receiptProcessor (26) = 89 assertions"
 Write-Host "Modules:  DataManagerCore.lua, ReceiptProcessor.lua (production modules)"
 Write-Host ""
 Write-Host "Not covered locally (Studio required):"
