@@ -1,0 +1,18 @@
+{
+  "name": "CashEmpireTest_Stage1",
+  "tree": {
+    "$className": "DataModel",
+    "ServerStorage": {
+      "$className": "ServerStorage",
+      "PlayerDataManager": {
+        "$path": "src/ServerScripts/PlayerDataManager.lua"
+      },
+      "DataManagerCore": {
+        "$path": "src/ServerScripts/DataManagerCore.lua"
+      },
+      "_Stage1Test_ErrorModule": {
+        "$path": "_test_fixtures/_Stage1Test_ErrorModule.lua"
+      }
+    }
+  }
+}

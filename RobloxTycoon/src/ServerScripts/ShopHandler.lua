@@ -54,6 +54,13 @@ MarketplaceService.ProcessReceipt = function(receiptInfo)
 	local data = PlayerDataManager.getData(player)
 	if not data then return Enum.ProductPurchaseDecision.NotProcessedYet end
 
+	-- Idempotency: if already processed, acknowledge without re-granting (SE-3).
+	local purchaseKey = tostring(receiptInfo.PurchaseId)
+	data.ProcessedReceipts = data.ProcessedReceipts or {}
+	if data.ProcessedReceipts[purchaseKey] then
+		return Enum.ProductPurchaseDecision.PurchaseGranted
+	end
+
 	local pid = receiptInfo.ProductId
 	local fulfilled = false
 
@@ -96,6 +103,15 @@ MarketplaceService.ProcessReceipt = function(receiptInfo)
 	local uc = ReplicatedStorage:FindFirstChild("UpdateCash")
 	if uc then uc:FireClient(player, data.Cash) end
 
+	-- Record receipt and save durably before returning PurchaseGranted (SE-3).
+	-- If save fails, return NotProcessedYet so Roblox retries; the in-memory
+	-- purchaseKey prevents double-grant on a same-session retry.
+	data.ProcessedReceipts[purchaseKey] = true
+	local saved = PlayerDataManager.savePlayer(player)
+	if not saved then
+		return Enum.ProductPurchaseDecision.NotProcessedYet
+	end
+
 	return Enum.ProductPurchaseDecision.PurchaseGranted
 end
 
@@ -114,8 +130,18 @@ ensureRemote(ReplicatedStorage, "UpdatePrestige")
 ensureRemote(ReplicatedStorage, "UpdateLeaderboard")
 
 local refreshRemote = ensureRemote(ReplicatedStorage, "RefreshGamepasses")
+local refreshCooldowns = {}  -- [userId] = last-call os.clock()
+local REFRESH_COOLDOWN = 30  -- minimum seconds between refreshes per player
 refreshRemote.OnServerEvent:Connect(function(player)
+	local now = os.clock()
+	local uid = player.UserId
+	if refreshCooldowns[uid] and (now - refreshCooldowns[uid]) < REFRESH_COOLDOWN then return end
+	refreshCooldowns[uid] = now
 	ShopHandler.checkGamepasses(player)
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+	refreshCooldowns[player.UserId] = nil
 end)
 
 return ShopHandler

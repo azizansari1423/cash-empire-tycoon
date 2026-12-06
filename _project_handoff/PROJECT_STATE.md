@@ -1,7 +1,7 @@
 # PROJECT_STATE.md — Cash Empire Tycoon
 
 **Last verified:** 2026-11-26
-**Verified by:** Claude Sonnet 4.6 (read-only assessment, this session)
+**Verified by:** Claude Sonnet 4.6 — full technical ownership, implementation session
 
 Fields marked `[UNVERIFIED — historical]` have not been confirmed in the current
 repository state and may be stale.
@@ -19,7 +19,7 @@ repository state and may be stale.
 ## Current Branch and HEAD
 
 **Active branch:** `feature/ai-collaboration-workflow`
-**HEAD commit:** `e15582b` — "test: verify handoff notification automation"
+**HEAD commit:** `91b3525` — "docs: establish AI project handoff structure"
 
 This branch was created for CI workflow automation (handoff notifications),
 not for game implementation. It is not the implementation branch.
@@ -44,7 +44,9 @@ not for game implementation. It is not the implementation branch.
 
 | File | Description |
 |------|-------------|
-| `RobloxTycoon/src/ServerScripts/PlayerDataManager.lua` | Stage 1 preamble applied: `HttpService` added, 9 state tables declared, full constants block, single `PlayerStore` (no `LockStore`), `JOB_ID` uses `GenerateGUID`. Underlying load/save functions are still pre-Stage-2. |
+| `RobloxTycoon/src/ServerScripts/PlayerDataManager.lua` | Stage 1 preamble + DataManagerCore extraction. `HttpService`, 9 state tables, constants, `JOB_ID`. Requires `DataManagerCore` via WaitForChild. Load/save still pre-Stage-2. |
+| `RobloxTycoon/default.project.json` | Added `DataManagerCore` entry to ServerStorage |
+| `aftman.toml` | Added `lune = "lune-org/lune@0.11.1"` |
 | `docs/claude-reviews/phase-1/architecture.md` | Modified (Revision 18 amendments) |
 | `docs/claude-reviews/phase-1/implementation-report.md` | Modified |
 | `docs/claude-reviews/phase-1/test-results.md` | Modified (Revision 18, 1974 lines) |
@@ -55,6 +57,9 @@ not for game implementation. It is not the implementation branch.
 - `CLAUDE.md`
 - `README.md`
 - `RobloxTycoon/_stage1_tests/` (4 test scripts)
+- `RobloxTycoon/_unit_tests/` (run_all.luau + 3 test suite files — 61 assertions, all passing)
+- `RobloxTycoon/src/ServerScripts/DataManagerCore.lua` (new production module)
+- `scripts/test.ps1` (PowerShell test runner)
 - `docs/claude-reviews/phase-1/candidate-b05aa20-review.md`
 - `docs/claude-reviews/phase-1/idempotency-gap-proposal.md`
 - `docs/claude-reviews/phase-1/replacement-implementation-plan.md`
@@ -66,7 +71,7 @@ not for game implementation. It is not the implementation branch.
 ## Development Focus
 
 **Current phase:** Phase 1 — Data Foundation
-**Sub-phase:** Stage 1 complete (preamble applied, unstaged); Stage 2 not started
+**Sub-phase:** Stage 1 preamble applied + DataManagerCore extracted (unstaged); local unit tests passing (61/61); Studio validation pending; Stage 2 unblocked by C-3 resolution
 
 ---
 
@@ -101,21 +106,37 @@ No separate lock DataStore exists in the target design.
 
 ---
 
-## Open Architecture Decision (Blocking Stage 2)
+## Architecture Decision C-3 — RESOLVED (2026-11-26)
 
-**C-3:** Whether the acquisition callback `ourRetry` check requires
-`sess.token == token` only (Alt 1) or `sess.token == token AND sess.jobId == JOB_ID`
-(Alt 2). Documented in `docs/claude-reviews/phase-1/idempotency-gap-proposal.md`.
-Must be resolved in writing before Stage 2 is implemented.
+**Decision:** Alternative 2 — Token + JOB_ID compound check.
+
+**Condition for Stage 2 acquisition callback:** `sess.token == token and sess.jobId == JOB_ID`
+
+**Rationale:**
+- BT-07a Scenario B (cross-server token injection) becomes a passing deterministic test
+- `_session.jobId` already in §2 schema — no migration needed
+- JOB_ID generation already correct in PlayerDataManager.lua line 23 (`GenerateGUID` fallback for Studio)
+- 2^-244 effective collision probability; Scenario B structurally rejected
+- Two targeted changes: §3 already done; §5.3 added in Stage 2
+
+Full analysis: `docs/claude-reviews/phase-1/idempotency-gap-proposal.md`
+
+**Stage 2 is now unblocked** pending Stage 1 Studio validation.
 
 ---
 
 ## Runtime Validation Status
 
-**No runtime tests have been executed.**
+**Local unit tests: EXECUTED — 61/61 passed (2026-11-26)**
+
+Command: `.\scripts\test.ps1` (requires lune on PATH — see IMPLEMENTATION_REPORT.md)
+Module tested: `DataManagerCore.lua` (same module PlayerDataManager requires)
+Coverage: deepCopy (15), makeDefaultData (20), mergeWithDefaults (26)
+
+**Studio runtime tests: not yet executed.**
 
 All scenario analyses in `test-results.md` are design-level (DESIGN: PASS).
-The following test scripts exist and are ready to run, but have not been executed:
+The following Studio test scripts exist and are ready to run, but have not been executed:
 
 | Script | Covers | Method |
 |--------|--------|--------|
@@ -168,11 +189,16 @@ these open critical defects that Stage 2–5 must address:
 
 **Run Stage 1 runtime validation in Roblox Studio.**
 
-1. Confirm working-tree `PlayerDataManager.lua` matches Stage 1 spec (already done — confirmed this session).
-2. Run `T-stage1-01` in a blank isolated Studio place (Method A).
-3. Run `RP-T-11` in the same place.
-4. On test pass: commit Stage 1 preamble to `feature/phase-1-data-foundation` (requires explicit user authorization before commit).
-5. Record C-3 architecture decision in writing before any Stage 2 work begins.
+1. Open Roblox Studio → File → New (blank baseplate place).
+2. In ServerStorage: create ModuleScript `PlayerDataManager` (paste full source from `RobloxTycoon/src/ServerScripts/PlayerDataManager.lua`).
+3. In ServerStorage: create ModuleScript `DataManagerCore` (paste full source from `RobloxTycoon/src/ServerScripts/DataManagerCore.lua`).
+4. In ServerStorage: create ModuleScript `_Stage1Test_ErrorModule` (source: exactly two lines — `error("_Stage1Test_ErrorModule: intentional load failure")` then `return {}`).
+5. In ServerScriptService: create Script `Stage1TestRunner` (paste full source from `RobloxTycoon/_stage1_tests/Stage1TestRunner.lua`).
+6. Click Run → View Output. Expected: 37/61 assertions pass + manual checklist.
+7. Record results in IMPLEMENTATION_REPORT.md.
+8. After Studio pass: begin Stage 2 (session acquisition with UpdateAsync + C-3 Alt 2 compound check).
+
+**Local unit tests:** Run `.\scripts\test.ps1` from repository root (requires lune on PATH — see IMPLEMENTATION_REPORT.md 2026-11-26 for lune install instructions).
 
 ---
 

@@ -40,6 +40,23 @@ local PLAYTIME_REWARDS = {
 	{ id = 6, waitSec = 1500, incomeMultSec = 0,  boostSec = 360 },
 }
 
+-- ── Per-player rate limiter ───────────────────────────────────────────────────
+local RATE_LIMITS = {}  -- [userId] = { [remote] = { count, since } }
+local RL_WINDOW   = 60  -- sliding window, seconds
+local RL_MAX      = { RedeemCode = 10, ClaimGift = 12, RequestRebirth = 10 }
+
+local function checkRate(uid, remote)
+	local now = os.clock()
+	RATE_LIMITS[uid] = RATE_LIMITS[uid] or {}
+	local slot = RATE_LIMITS[uid][remote]
+	if not slot or (now - slot.since) >= RL_WINDOW then
+		RATE_LIMITS[uid][remote] = { count = 1, since = now }
+		return true
+	end
+	slot.count += 1
+	return slot.count <= RL_MAX[remote]
+end
+
 -- ── Helpers ───────────────────────────────────────────────────────────────────
 local function fmt(n)
 	if n >= 1e9 then return string.format("$%.2fB", n / 1e9)
@@ -170,7 +187,10 @@ local function setupCollectorPad(plot)
 		PlayerDataManager.addCash(plr, pending)
 
 		local data = PlayerDataManager.getData(plr)
-		if data then UpdateCash:FireClient(plr, data.Cash) end
+		if data then
+			data.PendingCash = 0
+			UpdateCash:FireClient(plr, data.Cash)
+		end
 		UpdatePending:FireClient(plr, 0, false)
 		updateCollectorDisplay(plot, "Vault: $0", Color3.fromRGB(180, 255, 180))
 	end)
@@ -241,6 +261,7 @@ local spawnButton  -- forward declaration
 
 local function performRebirth(plr, data, plot)
 	PENDING_CASH[plr.UserId] = 0
+	data.PendingCash         = 0
 	data.UnlockedUpgrades    = { 1 }
 	data.Cash                = 0
 	data.PrestigeLevel       = (data.PrestigeLevel or 0) + 1
@@ -375,11 +396,14 @@ end
 
 -- ── Promo Code Redemption ─────────────────────────────────────────────────────
 RedeemCode.OnServerInvoke = function(plr, code)
+	if not checkRate(plr.UserId, "RedeemCode") then
+		return { success = false, message = "Too many requests. Please wait." }
+	end
 	if typeof(code) ~= "string" then
 		return { success = false, message = "Invalid input." }
 	end
 	code = code:match("^%s*(.-)%s*$"):upper()
-	if code == "" then
+	if code == "" or #code > 50 then
 		return { success = false, message = "Please enter a code." }
 	end
 
@@ -417,6 +441,7 @@ end
 -- ── ClaimGift Remote Handler ──────────────────────────────────────────────────
 ClaimGift.OnServerEvent:Connect(function(plr, giftId)
 	local uid = plr.UserId
+	if not checkRate(uid, "ClaimGift") then return end
 	if not SESSION_START[uid] then return end
 	local elapsed = os.clock() - SESSION_START[uid]
 
@@ -447,6 +472,7 @@ end)
 
 -- ── Manual Rebirth Remote Handler ─────────────────────────────────────────────
 RequestRebirth.OnServerEvent:Connect(function(plr)
+	if not checkRate(plr.UserId, "RequestRebirth") then return end
 	if DEBOUNCE[plr.UserId] then return end
 	local data = PlayerDataManager.getData(plr)
 	if not data or data.Cash < REBIRTH_COST then return end
@@ -508,6 +534,7 @@ task.spawn(function()
 				local pending   = PENDING_CASH[plr.UserId] or 0
 				local totalGain = income + pending
 				PENDING_CASH[plr.UserId] = 0
+				data.PendingCash = 0
 				if totalGain > 0 then
 					PlayerDataManager.addCash(plr, totalGain)
 					UpdateCash:FireClient(plr, data.Cash)
@@ -517,6 +544,7 @@ task.spawn(function()
 			else
 				if income > 0 then
 					PENDING_CASH[plr.UserId] = (PENDING_CASH[plr.UserId] or 0) + income
+					data.PendingCash = PENDING_CASH[plr.UserId]
 				end
 				local pending = PENDING_CASH[plr.UserId] or 0
 				UpdatePending:FireClient(plr, pending, false)
@@ -555,6 +583,8 @@ Players.PlayerAdded:Connect(function(player)
 	CLAIMED_GIFTS[uid]  = {}
 	BOOST_END_TIME[uid] = 0
 	local data = PlayerDataManager.loadPlayer(player)
+	if not data then return end
+	PENDING_CASH[uid]   = data.PendingCash or 0  -- restore saved vault balance
 	ShopHandler.checkGamepasses(player)
 
 	-- Group bonus (async to avoid blocking join)
@@ -596,6 +626,7 @@ Players.PlayerRemoving:Connect(function(player)
 	SESSION_START[uid]  = nil
 	CLAIMED_GIFTS[uid]  = nil
 	BOOST_END_TIME[uid] = nil
+	RATE_LIMITS[uid]    = nil
 	local plots = workspace:FindFirstChild("Plots")
 	if not plots then return end
 	for _, plot in ipairs(plots:GetChildren()) do

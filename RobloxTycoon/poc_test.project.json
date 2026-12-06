@@ -1,0 +1,12 @@
+{
+  "name": "CashEmpireTest_POC",
+  "tree": {
+    "$className": "DataModel",
+    "ServerStorage": {
+      "$className": "ServerStorage",
+      "ProbeModule": {
+        "$path": "_test_fixtures/ProbeModule.lua"
+      }
+    }
+  }
+}

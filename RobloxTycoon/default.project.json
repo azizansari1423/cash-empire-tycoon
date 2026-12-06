@@ -27,6 +27,9 @@
       "PlayerDataManager": {
         "$path": "src/ServerScripts/PlayerDataManager.lua"
       },
+      "DataManagerCore": {
+        "$path": "src/ServerScripts/DataManagerCore.lua"
+      },
       "ShopHandler": {
         "$path": "src/ServerScripts/ShopHandler.lua"
       },

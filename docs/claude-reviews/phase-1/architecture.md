@@ -1,8 +1,8 @@
-# Phase 1 Architecture — Cash Empire Tycoon (Revision 14)
+# Phase 1 Architecture — Cash Empire Tycoon (Revision 18)
 
 **Date:** 2026-11-25
 **Scope:** `PlayerDataManager.lua` session locking design
-**Status:** Revision 14 — pending approval before implementation
+**Status:** Revision 18 — pending approval before implementation
 
 ---
 
@@ -54,7 +54,7 @@ A fencing token is a string that proves "my specific load invocation wrote this 
 
 **Association with one session:** The token is specific to the tuple `(userId, server instance, loadPlayer invocation)`. It is stored in `sessionTokens[userId]` only after confirmed acquisition. If the same player loads again on the same server, a new token is generated and the old session must be verified to be unambiguously the current invocation's (see §5.2).
 
-**Studio fallback:** `HttpService:GenerateGUID(false)` does not require HTTP requests to be enabled — confirmed by its absence of a `Network` capability in the official Roblox documentation (the function carries only a `Write Parallel` tag, indicating it is a purely local UUID generation operation). The `pcall` is included as defensive programming only; the fallback `tostring(math.random(1e15)) .. "_" .. JOB_ID` is weaker but sufficient. The fallback is not expected to execute in practice. See §15 Risk 3 (downgraded to non-issue).
+**Studio availability confirmed:** `HttpService:GenerateGUID(false)` does not require HTTP requests to be enabled — confirmed by its absence of a `Network` capability in the official Roblox documentation (the function carries only a `Write Parallel` tag, indicating it is a purely local UUID generation operation). No `pcall` and no fallback are used. A predictable fallback (e.g., `math.random`) would break the token-uniqueness invariant under known seeding conditions (same-second Studio launch produces identical tokens when `game.JobId` is empty and the PRNG seed is time-based), and the invariant must hold universally — it is the sole correctness anchor for DataStore ownership. If `GenerateGUID` raises an unexpected error at §5.2, the UDQ-3 failure protocol applies: set `playerState[userId] = "failed"`, kick the player, return nil. Do not leave `playerState = "loading"`. See §15 Risk 3 (downgraded to non-issue) and UDQ-3 (replacement implementation plan).
 
 ---
 
@@ -146,7 +146,52 @@ playerState[userId] = "loading"
 
 This prevents two concurrent `loadPlayer` calls for the same player on the same server. No data can be overwritten by a racing second load.
 
-**D-22 caller responsibility — same-player rejoin during active load:** If `loadPlayer` is called while `playerState[userId] == "loading"` (a previous load is in progress, its `UpdateAsync` has not yet returned), it returns nil immediately with a warning. This can occur when the same player triggers `PlayerAdded` a second time before the first load completes — for example, if the player left and quickly rejoined the same server while the first load was still yielded inside `UpdateAsync`. The `PlayerAdded` handler must detect this case and kick the player with a retry message ("Data still loading from a previous session. Please wait and rejoin."). After the original load detects the player has left (§5.6 presence check) and releases the session, the player can successfully join any server.
+**D-22 same-server rejoin during active load — Option A (wait-then-start):** When `loadPlayer` is called while `playerState[userId] == "loading"` (a previous load is in progress, its `UpdateAsync` has not yet returned), the new invocation waits in a bounded loop until `playerState[userId]` becomes nil or `LOAD_WAIT_TIMEOUT` (30 s) elapses. This occurs when the same player triggers `PlayerAdded` a second time before the first load completes — for example, if the player left and quickly rejoined the same server.
+
+**Two-option analysis (see implementation report §D-22 for full details):**
+
+- **Option A — wait-then-start (chosen):** T_B waits for T_A to finish without setting any state. When `playerState` becomes nil, T_B performs a **pre-load presence check** (`player.Parent == nil`) and, if still present, starts a fresh acquisition normally. T_B is never kicked during the wait; no reconnection is required.
+- **Option B — per-attempt generation tokens:** Each load invocation registers a generation counter; T_A checks the generation on completion and skips activation if superseded. **Rejected:** T_B still cannot acquire the DataStore session until T_A's lock is released (a generation counter cannot supersede a live DataStore lock); generation tracking is additional shared mutable state between concurrent load attempts; it provides no correctness benefit that Option A does not already provide at lower complexity.
+
+**Revised §5.1 guard:**
+
+```
+if playerState[userId] ~= nil then
+    if playerState[userId] == "loading" then
+        -- A previous loadPlayer is in progress. Wait for it to complete (Option A).
+        local deadline = os.clock() + LOAD_WAIT_TIMEOUT
+        while playerState[userId] == "loading" and os.clock() < deadline do
+            task.wait(0.1)
+        end
+        if playerState[userId] ~= nil then
+            -- State did not become nil within timeout, or transitioned to "failed".
+            kick("Your data is still loading. Please wait and rejoin.")
+            return nil   -- no state was set during the wait; no cleanup needed
+        end
+        -- State is now nil. Perform pre-load presence check before proceeding.
+        if player.Parent == nil then
+            return nil   -- T_B left during the wait; no state to clean up
+        end
+        -- Fall through: proceed with normal load (playerState[userId] is nil)
+    else
+        -- Non-nil, non-"loading" state: active, disconnecting, failed, invalidated, etc.
+        -- These states indicate an ongoing or terminal lifecycle that cannot be safely preempted.
+        warn("loadPlayer: non-nil state " .. tostring(playerState[userId]) .. " for " .. player.Name)
+        return nil
+    end
+end
+playerState[userId] = "loading"
+```
+
+**Two-check ordering invariant (D-22, Revision 16):**
+
+1. **Pre-load presence check** (`player.Parent == nil` after wait exits with nil) runs **before** `playerState = "loading"` is set. If T_B has left during the wait, return nil — no state left behind, no cleanup required.
+2. **Post-acquisition presence check** (§5.6, `player.Parent == nil` after T_B's `UpdateAsync` returns) runs **before** session activation. If T_B has left during acquisition, inline release + `playerState = nil`.
+3. The window between check 1 and the `UpdateAsync` call is non-yielding (`playerState[userId] = "loading"` through token generation to the UpdateAsync call), so no disconnect can go undetected between those two steps.
+4. Taken together: all yielding windows are guarded. No ghost session and no kick-and-reconnect loop.
+5. **Non-yielding serialization boundary (Revision 16):** The entire sequence from "wait loop exits" to `playerState[userId] = "loading"` is non-yielding: the loop exit check, `playerState ~= nil` check, `player.Parent` read, and `playerState = "loading"` assignment all execute within a single coroutine slice. Roblox's cooperative scheduler cannot preempt between non-yielding instructions. Therefore: (a) no two waiters can pass the guard simultaneously — the first sets `playerState = "loading"`, which the second sees on its next loop check; (b) T_B cannot be incorrectly rejected after T_A clears state, because the loop-exit check and the `playerState ~= nil` check are evaluated atomically from T_B's perspective. See Timelines P and SS-1 through SS-4 for explicit proofs.
+
+**Limitation — T_A load failure during wait:** If T_A's load fails (all retries exhausted), `playerState` transitions from `"loading"` to `"failed"`. T_B's wait loop exits (`playerState != "loading"`). The check `playerState ~= nil` is true → T_B is kicked with retry message. After `PlayerRemoving` fires for T_A and D-21 cleanup clears state to nil, T_B may rejoin and load successfully. This is acceptable: DataStore unavailability affects all subsequent loads equally. See Timeline SS-3 in §10.4.
 
 ### 5.2 Fencing token generation
 
@@ -267,11 +312,18 @@ if player.Parent == nil then
         end)
         if ok and result ~= nil and result._session ~= nil
                 and result._session.token == token and result._session.released == true then
+            break  -- confirmed release
+        end
+        if ok and (result == nil or (result._session ~= nil
+                and result._session.token ~= token)) then
+            -- Token mismatch or nil result: another server now holds this session, or the
+            -- DataStore record is gone. We cannot release what we do not hold.
+            -- Treat as effectively released — consistent with §8.2 releaseSession.
             break
         end
         if not ok and attempt < RELEASE_RETRIES then task.wait(SAVE_BACKOFF * attempt) end
     end
-    warn("loadPlayer: player " .. userId .. " left during acquisition; session released.")
+    warn("loadPlayer: player " .. userId .. " left during acquisition; session released or held by another server.")
     playerState[userId] = nil      -- clear "loading"; allows future loads for this userId
     return nil
 end
@@ -288,16 +340,20 @@ sessionTokens[userId]  = token
 activeLocks[userId]    = true
 lastRefresh[userId]    = os.time()
 loadedData[userId]     = data               -- _session is NEVER in this table
+activePlayers[userId]  = player             -- D-23 (Revision 17): identity guard for disconnectPlayer
 playerState[userId]    = "active"
 return data
 ```
 
-**Ordering invariant for presence check (D-22):** The check (`player.Parent == nil`) runs after confirmed acquisition but **before** session activation. This ensures:
+**Ordering invariant for §5.6 (post-acquisition) presence check (D-22):** This check (`player.Parent == nil`) is the **second** of two presence checks (see §5.1 for the first). It runs after confirmed acquisition but **before** session activation. This ensures:
 
 1. If player is gone: the session is released inline; `playerState` is cleared to `"loading" → nil`; `sessionTokens`, `loadedData`, `activeLocks` are never set. A future same-server `loadPlayer` sees nil state and can proceed normally.
 2. If player is present: activation proceeds in the normal order (`sessionTokens → activeLocks → lastRefresh → loadedData → playerState → "active"`).
 
-**Limitation:** If the inline release DataStore call fails all retries, the session remains live in DataStore and blocks other servers for up to `LOCK_TTL` (60 s). This is acceptable: the player is gone, the data is consistent (the acquired session was never used), and TTL is the documented safety net.
+**Inline release outcomes (Revision 16):**
+- **Confirmed release (`ok=true`, token match, `released=true`):** Loop breaks immediately. Session is free; other servers can acquire without TTL wait.
+- **Token mismatch (`ok=true`, `result=nil` or `result._session.token ~= token`):** Another server already holds the session. Loop breaks early (Revision 16 fix — aligns with §8.2 `releaseSession`). We cannot release what we do not hold; the holding server's session is unaffected.
+- **All retries `ok=false` (DataStore errors):** Session may be ghost-acquired (see §15 Risk 9). `playerState = nil` is set regardless. `activeLocks` is never set in this path, so no refresh can extend the TTL anchor. Other servers are blocked for up to `LOCK_TTL` (60 s) **from `_session.since`** (the acquisition callback's `os.time()`), not from `playerState = nil` being set. The duration from `pcall` to `playerState = nil` is unbounded; if it exceeds `LOCK_TTL`, the session is already expired when T_B starts. There is no guaranteed maximum recovery time from `loadPlayer` start.
 
 ---
 
@@ -856,6 +912,9 @@ function disconnectPlayer(userId, player):
 
     if playerState[userId] == "failed" then
         -- Session was never activated (§5.6 never ran); no async operations outstanding.
+        -- activePlayers[userId] is nil here: it is set only in §5.6's activation block,
+        -- which is not reached in any failed-load path. No identity guard is required:
+        -- "failed" and "active" are mutually exclusive values of playerState.
         -- Safe to clear all state immediately.
         playerState[userId] = nil
         invalidated[userId] = nil
@@ -863,15 +922,35 @@ function disconnectPlayer(userId, player):
     end
 
     if playerState[userId] == "invalidated" then
+        -- D-24 (Revision 18): Player-object identity guard for "invalidated" cleanup.
+        -- activePlayers[userId] is non-nil here — guaranteed by control flow:
+        --   • "invalidated" can only be set from "active" (§6.3 Step 3, §7.2, §7.3).
+        --   • "active" requires §5.6 activation, which sets activePlayers in the same
+        --     non-yielding block as playerState = "active".
+        --   • No code path clears activePlayers while leaving playerState = "invalidated":
+        --     every cleanup path (drain-timeout, save-failed, step-7, D-21) that clears
+        --     activePlayers also transitions playerState away from "invalidated" atomically
+        --     (non-yielding, same coroutine slice).
+        -- Without this guard, a stale PlayerRemoving from an older player object whose
+        -- session preceded T_C's (and whose own state was "failed" or nil) would execute
+        -- the full "invalidated" cleanup against T_C's session data. That cleanup is
+        -- functionally safe in the current design (same end state), but it violates
+        -- session ownership, clears T_C's data prematurely, and would become incorrect
+        -- if any future path assumes exclusive cleanup ownership.
+        if activePlayers[userId] ~= player then
+            return   -- stale PlayerRemoving; this player did not own the invalidated session
+        end
+
         -- Autosaves may still be in flight (they captured token before invalidation).
         -- They will all complete with confirmedSessionLoss (session is stolen), so there
         -- is no data to write. BindToClose does not need to wait for them.
         --
         -- Clear data-serving tables immediately (safe regardless of inFlightSaves):
-        loadedData[userId]  = nil
-        invalidated[userId] = nil
-        activeLocks[userId] = nil
-        lastRefresh[userId] = nil
+        loadedData[userId]   = nil
+        invalidated[userId]  = nil
+        activeLocks[userId]  = nil
+        lastRefresh[userId]  = nil
+        activePlayers[userId] = nil   -- D-24: cleared with session ownership confirmed
         -- shuttingDown[userId] is nil here (lifecycle was never owned for this player).
 
         if (inFlightSaves[userId] or 0) == 0 then
@@ -890,7 +969,22 @@ function disconnectPlayer(userId, player):
         return
     end
 
-    if playerState[userId] ~= "active": return       -- not in a state we can disconnect
+    if playerState[userId] ~= "active" then return end   -- not in a state we can disconnect
+
+    -- D-23: Player-object identity guard (Revision 17).
+    -- A stale PlayerRemoving for a previous player object (e.g., T_B was kicked during
+    -- T_A's failed load, but T_B's disconnect notification arrives after T_C has fully
+    -- activated a new session) can reach this point. Without this guard, T_B's
+    -- disconnectPlayer call would proceed using T_C's token from sessionTokens[userId],
+    -- correctly save T_C's data, release T_C's DataStore session, and clear all state —
+    -- leaving T_C with no data while still on the server.
+    -- activePlayers[userId] is set at the same moment playerState becomes "active" (§5.6),
+    -- in the same non-yielding block. It is cleared in every cleanup path (steps 3–7 and
+    -- the D-21 "invalidated" cleanup).
+    if activePlayers[userId] ~= player then
+        return   -- stale PlayerRemoving; this player did not activate the current session
+    end
+
     shuttingDown[userId] = true
     playerState[userId] = "disconnecting"
     
@@ -915,14 +1009,20 @@ function disconnectPlayer(userId, player):
         -- Session expires by TTL (activeLocks cleared → no refreshes → TTL countdown from
         -- last _session.since write in DataStore, which may be later than this point
         -- if an in-flight refresh completed after disconnect began — see §7.5).
+        -- Clear per-player data before transitioning state. No yield exists in this block,
+        -- but this ordering (data cleared before playerState → "abandoned") is consistent
+        -- with the D-21 invalidated path. activePlayers invariant: non-nil in "active" and
+        -- "disconnecting"; remains non-nil in "invalidated" until the authorized D-24 cleanup
+        -- executes; nil in "failed" and "abandoned".
+        loadedData[userId]    = nil
+        invalidated[userId]   = nil
+        lastRefresh[userId]   = nil
+        activePlayers[userId] = nil   -- D-23: cleared before playerState transition
         playerState[userId] = "abandoned"
         warn("disconnectPlayer: autosave drain timeout for userId=" .. userId
              .. ". Session expires in ~" .. LOCK_TTL .. "s from last DataStore refresh write.")
         -- inFlightSaves is NOT cleared: the autosave owns its counter slot.
         -- It will decrement inFlightSaves[userId] itself when its UpdateAsync completes.
-        loadedData[userId]    = nil
-        invalidated[userId]   = nil
-        lastRefresh[userId]   = nil
         -- sessionTokens[userId] is left intact intentionally (D-20 fix).
         -- §6.3 Step 2 requires sessionTokens to be non-nil to verify that this autosave's
         -- completion belongs to the T_A session (not a newer T_B). §6.3 Step 4 clears it.
@@ -962,6 +1062,7 @@ function disconnectPlayer(userId, player):
         lastRefresh[userId]   = nil
         inFlightSaves[userId] = nil   -- disconnectSave already decremented to 0
         sessionTokens[userId] = nil
+        activePlayers[userId] = nil   -- D-23
         shuttingDown[userId]  = nil
         playerState[userId]   = nil   -- clear terminal state; enables rejoin on same server
         return
@@ -975,6 +1076,7 @@ function disconnectPlayer(userId, player):
     lastRefresh[userId]   = nil
     inFlightSaves[userId] = nil
     sessionTokens[userId] = nil      -- cleared here; was preserved through step 2 for §6.3 identity check
+    activePlayers[userId] = nil      -- D-23: cleared here; guard no longer needed after disconnect completes
     shuttingDown[userId]  = nil
     playerState[userId]   = nil   -- clear "released" or "abandoned"; enables rejoin on same server
     -- Clearing playerState to nil is safe here: all async operations (drain, disconnectSave,
@@ -1327,25 +1429,78 @@ T5  Other servers: T_A session has released=true in DataStore → can acquire im
 Expected: No ghost "active" session created. Session released promptly. playerState cleared. DESIGN: PASS
 ```
 
-**Timeline M-B: Player leaves and rejoins same server while original load is in progress (D-22 leave-and-rejoin)**
+**Timeline M-B: Player leaves and rejoins same server while original load is in progress (D-22 Option A — Revision 15)**
 
 ```
-T0  PlayerAdded for X. loadPlayer(X): playerState[X]="loading". UpdateAsync yields.
+T0  PlayerAdded for X. loadPlayer(X): playerState[X]="loading". T_A's UpdateAsync yields.
 T1  PlayerRemoving fires for X (player left).
-    disconnectPlayer: playerState=="loading" → returns immediately (not "failed", not "invalidated", not "active").
+    disconnectPlayer(X): playerState[X]=="loading" → not "failed", not "invalidated", not "active"
+    → returns immediately. No cleanup (session not activated).
 T2  PlayerAdded for X (player rejoined same server before T_A's load completes).
-    loadPlayer(X): playerState[X]=="loading" ≠ nil → §5.1 rejects.
-    Returns nil to PlayerAdded handler. ✅
-    Caller responsibility: game code detects player present but loadPlayer returned nil →
-    kick player: "Data still loading from previous session. Please wait and rejoin."
-T3  T_A's UpdateAsync returns: acquisition confirmed.
-    §5.6 presence check: player.Parent==nil (original T_A player object; T_B is a different object).
-    Inline release for T_A issued. playerState[X]=nil.
-T4  T_B can now join any server and load successfully on the next connection attempt.
-Expected: T_B blocked during T_A's active load; kicked with guidance; no ghost session;
-         next rejoin (after T_A releases) succeeds. DESIGN: PASS
-Caller responsibility: PlayerAdded handler must check if player is still present when
-loadPlayer returns nil, and kick with an appropriate retry message.
+    loadPlayer(X): playerState[X]=="loading" → Option A wait loop starts.
+    T_B does NOT set playerState[X]. T_B loops on task.wait(0.1).
+T3  T_A's UpdateAsync returns: result._session.token==T_A → acquisition confirmed.
+    §5.6 presence check: player.Parent==nil (T_A's player object; T_B is a different object).
+    Inline release for T_A: writes _session.released=true. playerState[X]=nil.
+T4  T_B's wait loop: playerState[X]=="loading"? NO (now nil) → loop exits.
+    playerState[X] ~= nil? NO (it is nil) → no kick.
+    Pre-load presence check: player.Parent==nil? T_B is present → NO. Continue.
+    T_B sets playerState[X]="loading". Token T_B generated. UpdateAsync yields.
+T5  T_B's UpdateAsync returns: T_A session released=true → T_B acquires.
+    §5.6 presence check: T_B still present → proceed.
+    Session activated: sessionTokens[X]=T_B; playerState[X]="active". ✅
+T6  T_B loads successfully on the same server. T_B was never kicked. ✅
+Expected: T_B waits without disconnecting; loads on same server after T_A's inline release.
+No ghost session (T_A's presence check prevents ghost activation). ✅
+No kick-and-reconnect loop (Option A eliminates the loop from Revision 14). ✅
+DESIGN: PASS
+```
+
+**Timeline SS-3: T_A's load fails during T_B's wait (Option A limitation)**
+
+```
+T0  T_A starts load. playerState[X]="loading". UpdateAsync fails (DataStore unavailable).
+T1  PlayerAdded for X (T_B joins while T_A's retries are running).
+    loadPlayer(X): playerState[X]=="loading" → Option A wait loop starts.
+T2  T_A's last retry fails. §5.5: playerState[X]="failed"; T_A kicked.
+T3  T_B's wait loop: playerState[X]=="failed" (not "loading") → loop exits.
+    playerState[X] ~= nil ("failed") → T_B kicked with "data still loading" message.
+T4  PlayerRemoving fires for T_A. D-21 cleanup: playerState[X]=nil; invalidated[X]=nil.
+T5  PlayerRemoving fires for T_B. No cleanup (T_B never set state). No-op.
+T6  T_B retries join → playerState[X]==nil → load starts normally.
+Expected: T_B kicked when T_A's load fails; can retry after D-21 cleanup. DESIGN: PASS
+Limitation: T_B must reconnect once after T_A fails. This is acceptable (DataStore failure
+            is a degraded path; informing T_B is correct behavior).
+```
+
+**Timeline SS-4: T_B leaves during the Option A wait period (pre-load presence check)**
+
+```
+T0  T_A starts load. playerState[X]="loading". UpdateAsync yields.
+T1  T_B joins. Option A wait loop starts (T_B has not set any state).
+T2  T_B disconnects during the wait. PlayerRemoving fires for T_B.
+    disconnectPlayer(X): playerState[X]=="loading" → returns immediately.
+    (T_B never set any state; nothing to clean up.)
+T3  T_A's UpdateAsync returns. §5.6 presence check: T_A's player.Parent==nil → inline release.
+    playerState[X]=nil.
+T4  T_B's wait loop exits: playerState[X]==nil.
+    Pre-load presence check: T_B's player.Parent==nil → YES (T_B left at T2).
+    return nil. ✅ No state left behind.
+Expected: T_B leaves during wait; pre-load check catches it; no state corruption. DESIGN: PASS
+```
+
+**Timeline SS-5: T_B leaves during acquisition after wait (§5.6 post-acquisition check)**
+
+```
+T0  T_A starts load, yields. T_B waits (Option A).
+T1  T_A's load completes (presence check: T_A gone → inline release → playerState=nil).
+T2  T_B's wait exits. Pre-load check: T_B present. T_B sets playerState[X]="loading".
+    T_B generates token T_B, starts UpdateAsync. Yields.
+T3  T_B disconnects during acquisition.
+    PlayerRemoving fires for T_B. disconnectPlayer(X): playerState=="loading" → returns immediately.
+T4  T_B's UpdateAsync returns: acquisition confirmed.
+    §5.6 presence check: T_B's player.Parent==nil → YES. Inline release. playerState[X]=nil.
+Expected: §5.6 presence check catches T_B leaving during acquisition. No ghost session. DESIGN: PASS
 ```
 
 **Timeline N: "invalidated" state PlayerRemoving cleanup; `inFlightSaves == 0` at PlayerRemoving (D-21)**
@@ -1392,17 +1547,153 @@ Expected: Deferred cleanup via §6.3 Step 4; same-server rejoin enabled after la
 
 ```
 T0  loadPlayer(X): all LOAD_RETRIES exhausted (DataStore unavailable).
-    playerState[X]="failed"; invalidated[X]=true; player kicked.
+    playerState[X]="failed"; invalidated[X]=true; player kicked (T_A kicked).
     (sessionTokens, loadedData, activeLocks, inFlightSaves: all nil — session never activated.)
-T1  PlayerRemoving fires. disconnectPlayer(X): playerState[X]=="failed".
-    D-21 terminal cleanup: playerState[X]=nil; invalidated[X]=nil.
-    Returns immediately.
-T2  Same-server rejoin: loadPlayer(X): playerState[X]==nil → allowed. ✅
+    If T_B was in §5.1 wait loop: T_B's loop sees playerState=="failed" (non-"loading") → exits.
+    T_B checks playerState ~= nil → "failed" is non-nil → T_B kicked. T_B did NOT set any state.
+T1  PlayerRemoving fires for T_B (T_B's client disconnected; T_B was kicked at T0).
+    disconnectPlayer(X): playerState[X]=="failed" → D-21 terminal cleanup:
+    playerState[X]=nil; invalidated[X]=nil. Returns immediately.
+T2  PlayerRemoving fires for T_A (T_A's client disconnected; T_A was kicked at T0).
+    disconnectPlayer(X): playerState[X]==nil → guard (playerState ~= "active") → returns immediately.
+    (T_B already cleaned up T_A's "failed" state at T1; T_A cleanup is a safe no-op. ✅)
+T3  Same-server rejoin: loadPlayer(X): playerState[X]==nil → allowed. ✅
 Expected: playerState and invalidated cleared; same-server rejoin enabled. DESIGN: PASS
+Cross-cleanup ordering (Revision 16): T_B's PlayerRemoving may fire before T_A's. T_B's D-21
+cleanup correctly clears "failed" state; T_A's subsequent cleanup sees nil → early return. Benign:
+both paths produce the same final state (nil). No identity check required because "failed" state
+has no session token (session was never activated). ✅
 Note: If loadPlayer failed due to confirmed session loss (§5.5 line 2):
       playerState[X]="failed"; invalidated[X]=nil (not set in that path).
       Cleanup: playerState[X]=nil; invalidated[X]=nil (clearing nil is safe).
       Outcome identical. ✅
+```
+
+**Timeline O-B: "failed" state with possible ghost DataStore session (F-1 path, Revision 16)**
+
+```
+Precondition: loadPlayer exhausts LOAD_RETRIES with all ok=false (DataStore service errors).
+              The acquisition callback may have executed and written token T_A to DataStore
+              before the error was returned (write committed; ack lost — standard at-least-once
+              DataStore semantics). This is the ghost-session risk (§15 Risk 9).
+
+T0  loadPlayer(X): attempt 1 — pcall returns ok=false (DataStore error).
+    Callback may have written {token=T_A, since=os.time()} to DataStore before the error.
+T1  loadPlayer(X): attempts 2–3 — all ok=false. Loop exits without confirmed acquisition.
+    playerState[X]="failed"; invalidated[X]=true; player kicked.
+    (In-memory: sessionTokens=nil, inFlightSaves=nil, loadedData=nil — session never activated.)
+T2  PlayerRemoving fires. disconnectPlayer(X): playerState[X]=="failed" → D-21 cleanup:
+    playerState[X]=nil; invalidated[X]=nil. Returns immediately.
+    D-21 cleanup does NOT issue a DataStore release — there is no confirmed token to release with.
+T3  Same-server rejoin: loadPlayer(X): playerState[X]==nil → load starts.
+    T_B's acquisition callback: if T_A's session was ghost-acquired,
+    current._session.token==T_A; (now - sess.since) < LOCK_TTL (60s).
+    Session appears live → T_B's callback returns nil → T_B kicked ("active on another server").
+T4  T_B retries on any server for up to LOCK_TTL seconds. Session expires at T0+LOCK_TTL.
+    After expiry, any server can acquire normally. ✅
+
+Expected: In-memory state correctly cleared by D-21. Ghost DataStore session (if any) expires
+by LOCK_TTL = 60s. Behavior identical to the abandoned-path TTL behavior. DESIGN: PASS
+Classification: Ghost-session risk is INFERRED (requires runtime verification to confirm whether
+DataStore at-least-once semantics produce a ghost in practice). TTL safety net is PROVEN.
+See §15 Risk 9.
+```
+
+---
+
+**D-21 safety proofs — Timelines P through S (Revision 15)**
+
+**Timeline P: "failed"-state cleanup cannot clear a newer load — identity proof**
+
+```
+Claim: D-21 "failed"-state cleanup cannot clear a T_B session that has already started.
+Proof by invariant:
+  §5.1 rejects any loadPlayer call when playerState[userId] is non-nil.
+  "failed" is non-nil and non-"loading" → §5.1's else branch → T_B blocked (warn + return nil).
+  Therefore T_B cannot have set playerState="loading" while state is "failed".
+
+Timeline:
+T0  T_A's load fails. playerState[X]="failed". T_A kicked.
+T1  T_B attempts to join. §5.1: playerState=="failed" (non-nil, non-"loading") → return nil.
+    T_B cannot proceed past §5.1 while state is "failed".
+T2  PlayerRemoving fires for T_A. D-21 cleanup: playerState[X]=nil; invalidated[X]=nil.
+T3  T_B now sees nil state → allowed.
+
+No identity check required: "failed" state has no session token (§5.6 never ran);
+no async operations are outstanding; cleanup is unconditional and correct.
+T_B can only start AFTER T2, structurally. The cooperative scheduler serialises T1
+(non-yielding) and T2 at their respective call boundaries. PROOF: PASS ✅
+```
+
+**Timeline Q: "invalidated"-state deferred cleanup — §6.3 Step 4 cannot fire against T_B**
+
+```
+Claim: §6.3 Step 4 (the deferred cleanup triggered by the last in-flight save) fires only
+       when playerState=="abandoned". T_B's session uses "loading"/"active"; Step 4 cannot
+       clear T_B state.
+
+Timeline (deferred path, inFlightSaves[X]=1 at PlayerRemoving):
+T0  T_A's session invalidated. playerState[X]="invalidated". T_A kicked.
+T1  PlayerRemoving fires. D-21 cleanup: inFlightSaves[X]=1 > 0 → partial cleanup.
+    playerState[X]="abandoned". loadedData/invalidated/activeLocks/lastRefresh cleared.
+T2  §5.1: playerState[X]=="abandoned" (non-nil, non-"loading") → T_B blocked.
+    T_B cannot proceed past §5.1 while state is "abandoned".
+T3  In-flight save completes. §6.3 Step 4: playerState=="abandoned" AND inFlightSaves==0
+    → sessionTokens[X]=nil; inFlightSaves[X]=nil; playerState[X]=nil.
+T4  ONLY after T3 can T_B start: §5.1 sees nil → allowed.
+
+Step 4 guard is "playerState == abandoned". T_B's state is "loading"/"active", never "abandoned".
+Step 4 fires exactly once per abandoned session, by the last save completion event.
+After Step 4, playerState=nil and T_B starts fresh. No Step 4 can fire against T_B. PROOF: PASS ✅
+```
+
+**Timeline R: In-flight save decrement (§6.3 Step 1) cannot corrupt T_B session counters**
+
+```
+Claim: T_A's in-flight save decrement cannot occur while T_B's inFlightSaves counter is active.
+Proof by structural invariant:
+
+  Normal path: drain (§10.1 step 3) waits for inFlightSaves==0 before disconnectSave runs.
+  disconnectSave decrements to 0. Step-7 cleanup sets playerState=nil. T_B's load starts only
+  after step 7, which runs only after all T_A saves have completed and been decremented.
+
+  Drain-timeout path: §5.1 blocks T_B while playerState=="abandoned" (non-nil).
+  §6.3 Step 4 sets playerState=nil in the same non-yielding execution block that decrements
+  the last counter slot. T_B sees nil only after that last decrement has already executed.
+
+Both paths: when T_B is active (playerState=="active"), ALL T_A decrement events have
+already completed. No T_A §6.3 Step 1 can execute against T_B's inFlightSaves counter.
+
+If this structural invariant were violated (scheduler anomaly):
+  §6.3 Step 2 catches stale completions: sessionTokens[X]==T_B ≠ capturedToken(T_A) → return false.
+  BUT: Step 2 cannot undo the Step 1 decrement already applied to T_B's counter.
+  The structural guarantee must hold. (See Timeline L note.) PROOF: PASS ✅ (structural)
+```
+
+**Timeline S: In-flight refresh with "invalidated"/"abandoned" state — dual identity check**
+
+```
+Claim: A refresh task that completes while playerState is "invalidated" or "abandoned"
+       cannot modify state belonging to a T_B session.
+
+Case 1: Refresh completes with playerState=="invalidated" (cleanup not yet run):
+  §7.2 result handler: playerState[X]=="invalidated" ≠ "active" → first check fails → return false. ✅
+
+Case 2: Refresh completes with playerState=="abandoned" (D-21 deferred post-transition):
+  §7.2 result handler: playerState[X]=="abandoned" ≠ "active" → first check fails → return false. ✅
+
+Case 3: T_A active → T_A cleanup completes → T_B becomes "active" → stale T_A refresh completes:
+  §7.2 success path: playerState[X]=="active" ✓; sessionTokens[X]==T_B ≠ capturedToken(T_A)
+  → second check fails → return false. lastRefresh not updated. T_B unaffected. ✅
+
+Case 4: Refresh completes with playerState=="loading" (T_B in §5.1 wait or acquisition):
+  §7.2: playerState[X]=="loading" ≠ "active" → first check fails → return false. ✅
+
+No path allows a stale T_A refresh result to modify T_B's state. PROOF: PASS ✅
+
+Note: D-21 terminal cleanup clears activeLocks[userId] in all paths (immediate and deferred).
+After cleanup, the refresh loop stops scheduling new refreshes for this userId.
+Any refresh already in-flight when cleanup ran is blocked by the dual identity check above.
 ```
 
 ---
@@ -1442,6 +1733,7 @@ Note: If loadPlayer failed due to confirmed session loss (§5.5 line 2):
 | `LOCK_REFRESH` | 20 s | 3 misses before TTL expires; refresh well inside TTL window |
 | `LOAD_RETRIES` | 3 | 3 attempts; total wait up to 6 s |
 | `LOAD_BACKOFF` | 2 s | 2 s / 4 s between attempts |
+| `LOAD_WAIT_TIMEOUT` | 30 s | Maximum time §5.1 Option A waits for a prior load to complete before kicking the rejoining player; covers worst-case load retry duration (~12 s) plus inline release duration (~10 s) plus margin |
 | `SAVE_RETRIES` | 3 | Same pattern |
 | `SAVE_BACKOFF` | 2 s | 2 s / 4 s between attempts |
 | `RELEASE_RETRIES` | 3 | Best-effort release; TTL is the safety net if all fail |
@@ -1458,6 +1750,7 @@ Note: If loadPlayer failed due to confirmed session loss (§5.5 line 2):
 | `loadFailed = {}` | Replace with `invalidated = {}` (broader scope; also covers session loss) |
 | `playerState = {}` | Add (lifecycle state machine) |
 | `sessionTokens = {}` | Add |
+| `activePlayers = {}` | Add (D-23 Revision 17): stores the active player object per userId; used to prevent stale PlayerRemoving events from disconnecting a newer active session. Also guards "invalidated" cleanup (D-24 Revision 18): identity check added at start of "invalidated" branch. |
 | `lastRefresh = {}` | Add |
 | `inFlightSaves = {}` | Add (counts active UpdateAsync save calls per player; `disconnectPlayer` waits for 0 before saving/releasing) |
 | `shuttingDown = {}` | Add (single-ownership flag for disconnect lifecycle; prevents competing saves/releases from PlayerRemoving and BindToClose) |
@@ -1502,7 +1795,7 @@ The design assumes: if a write succeeds but the ack is lost, the retry's callbac
 
 **Risk 3 — Studio `HttpService:GenerateGUID` availability (NON-ISSUE — downgraded)**
 
-Official Roblox documentation (`HttpService:GenerateGUID`, verified 2026-11-24) shows this function carries only a `Write Parallel` capability tag with no `Network` capability, confirming it is a local UUID generation operation that does not require HTTP requests to be enabled. The premise that HTTP requests must be enabled in Studio was incorrect. The `pcall` fallback in §3 is harmless but not needed in practice. The fallback token is weaker (not cryptographically unique) but it will not execute during normal Studio or production use. Risk 3 is downgraded to a non-issue; the defensive `pcall` can be retained at no cost.
+Official Roblox documentation (`HttpService:GenerateGUID`, verified 2026-11-24) shows this function carries only a `Write Parallel` capability tag with no `Network` capability, confirming it is a local UUID generation operation that does not require HTTP requests to be enabled. The premise that HTTP requests must be enabled in Studio was incorrect. Risk 3 is downgraded to a non-issue. No `pcall` or fallback is used (see §3 and UDQ-3): since `GenerateGUID` cannot fail in practice, the correctness invariant is maintained on every code path without requiring a weaker fallback.
 
 **Risk 4 — PlayerRemoving vs BindToClose ordering during shutdown**
 
@@ -1535,6 +1828,75 @@ When `disconnectPlayer` clears `activeLocks[userId]`, a currently-running `refre
 **D-20 interaction (confirmed no change):** D-20 preserves `sessionTokens[userId]` through `disconnectPlayer` step 2, but this does not affect Risk 8. The refresh task already captured its token from `sessionTokens` before `disconnectPlayer` ran. D-20 changes what `sessionTokens` holds in memory; it does not change what the refresh callback captured or what it writes to DataStore. The dual identity check in §7.2 correctly prevents local state corruption but cannot prevent the DataStore `_session.since` write that already occurred inside the callback. Risk 8 is unaffected by D-20.
 
 **Mitigation (optional, not in current design):** The refresh task could check `playerState[userId] == "active"` before the `UpdateAsync` call and return early if not. This reduces the window (skips the call if already disconnecting) but does not fully eliminate the risk — a yield inside `UpdateAsync` can still race with a `disconnectPlayer` call that starts after the check. This mitigation is not part of the current architecture.
+
+**Risk 9 — Ghost DataStore session after all acquisition retries return DataStore errors (§5.5 F-1 path) (Revision 17)**
+
+When `loadPlayer` exhausts all `LOAD_RETRIES` with `ok=false` (DataStore service errors), `playerState[userId]` transitions to `"failed"` and the player is kicked. If any acquisition attempt had its callback execute AND the write committed to DataStore, but the acknowledgement was lost before `pcall` received it (write committed, ack lost — Case C), the DataStore session remains live with T_A's token for up to `LOCK_TTL` (60 s) from `_session.since`.
+
+**D-21 "failed" cleanup** correctly clears all in-memory state (`playerState`, `invalidated`) but does **not** issue a DataStore release, because: (a) no confirmed token is available (`sessionTokens` was never set), and (b) it is impossible to know which, if any, attempt ghost-acquired the session.
+
+**TTL anchor:** `_session.since` is `os.time()` as written by the acquisition callback. Because `activeLocks[userId]` is never set for a failed load, no `refreshSession` task can run, and the TTL anchor cannot be extended after the callback writes. The ghost session, if it exists, expires exactly `LOCK_TTL` seconds after the callback execution that wrote it.
+
+**No guaranteed maximum recovery time from `loadPlayer` start:** `pcall(UpdateAsync, ...)` yields until DataStore responds. Roblox does not document a maximum latency per call. With `LOAD_RETRIES = 3` and backoff of 2 s / 4 s, the last callback may execute at an arbitrarily late time relative to `loadPlayer`'s start. The 60-second guarantee is from `_session.since`, not from any point in local code.
+
+**Case C + Case D interaction (Revision 17):** Under standard read-your-writes DataStore consistency, if attempt 1's callback committed T_A's token, attempt 2's callback reads `current._session.token == T_A == token` → returns `current` (idempotent) → `pcall` returns `ok=true, result.token == token` → load **succeeds**. The F-1 ghost session requires both: (a) write committed, AND (b) subsequent retry callback cannot observe the committed write. This would require eventual-consistency lag between write and read visibility. Under standard consistency, F-1 ghost sessions should not arise; the risk is platform-behavior-dependent.
+
+**Impact:** Other servers attempting to load data for this userId see T_A's ghost session as a live lock and are blocked until `LOCK_TTL` expires from `_session.since`. Same-server rejoin is unblocked by D-21 cleanup (see Timeline O-B in §10.4), but that rejoining load will also be blocked by the ghost session until the same TTL expires.
+
+**Same-server blocking bound (Revision 17 correction):** The ghost session's `_session.since` is from a callback execution time `t_last` that strictly precedes `playerState = "failed"` (all callbacks complete before pcall returns, which completes before "failed" is set). D-21 cleanup and T_B's first load attempt occur strictly after `playerState = "failed"`. Therefore, the remaining TTL at T_B's first load attempt is `max(0, (t_last + LOCK_TTL) - t_B) < LOCK_TTL`. **Same-server T_B blocking duration is strictly less than LOCK_TTL (60 s) from T_B's first load attempt.** This bound is proven by control flow, given that PlayerRemoving fires. Cross-server recovery: bounded by LOCK_TTL from `t_last`, which may be before or after any other server's load attempt — no cross-server bound is guaranteed.
+
+**Mitigation:** None. This is the same TTL-based behavior as the abandoned path (Risk 7). The trigger condition (3 consecutive DataStore errors) already indicates a DataStore service outage.
+
+**Classification:** Ghost-session risk (Case C) is INFERRED and PLATFORM-DEPENDENT (requires runtime testing to confirm Roblox DataStore consistency behavior under `ok=false` conditions and whether committed-write-with-lost-ack occurs in practice). The TTL expiry path is PROVEN SUFFICIENT once a ghost session is assumed. The Case C + Case D interaction that prevents the ghost session under standard consistency is INFERRED.
+
+---
+
+**Risk 10 — Stale PlayerRemoving executes "invalidated" cleanup against a newer session (Revision 18)**
+
+Before Revision 18, the D-21 "invalidated" cleanup branch in `disconnectPlayer` executed before the D-23 `activePlayers` identity guard. A stale `PlayerRemoving` from an older Player object (T_A) could enter the "invalidated" branch when T_C's session held `playerState = "invalidated"`, and clear T_C's session state — including `loadedData`, `sessionTokens`, `activePlayers`, `activeLocks`, `lastRefresh` — without any ownership check.
+
+**Transition audit — every path that sets `playerState = "invalidated"`:**
+
+| Path | Precondition (dual identity check required) | activePlayers state at transition |
+|---|---|---|
+| §6.3 Step 3 (autosave `confirmedSessionLoss`) | `playerState == "active"` AND `sessionTokens == capturedToken` | non-nil (set in §5.6, same non-yielding block as `playerState = "active"`) |
+| §7.2 (refresh result, ownership lost) | `playerState == "active"` AND `sessionTokens == capturedToken` | non-nil |
+| §7.3 (refresh persistent failure, TTL expiry) | `playerState == "active"` AND `sessionTokens == capturedToken` | non-nil |
+
+All three paths require `playerState == "active"` as a precondition. `activePlayers` is set in §5.6's activation block in the same non-yielding sequence as `playerState = "active"`. Therefore `activePlayers[userId]` is non-nil when `playerState[userId]` is first set to `"invalidated"`, and remains non-nil in `"invalidated"` state until the authorized D-24 cleanup executes. The precise invariant is: `activePlayers[userId]` is non-nil in `"active"` and `"disconnecting"` states, and remains non-nil in `"invalidated"` until the matching Player object passes D-24 and performs cleanup; it is nil in `"failed"` and `"abandoned"` states, subject to the documented transition paths. These invariants describe stable coroutine boundaries. Cleanup may temporarily update the two tables in sequence, but those updates occur within non-yielding blocks, preventing another coroutine from observing an intermediate state.
+
+**Proof that `activePlayers` cannot be cleared while `playerState` remains `"invalidated"`:**
+
+Every path that clears `activePlayers` is inside `disconnectPlayer`. Each of those paths also transitions `playerState` away from `"invalidated"` atomically (non-yielding, same coroutine slice):
+
+| Path | activePlayers cleared | playerState at same time |
+|---|---|---|
+| D-21 "invalidated" cleanup (new, with D-24 guard) | yes | set to nil (Case A) or "abandoned" (Case B) in same non-yielding block |
+| Drain-timeout path | yes | "abandoned" (precedes `activePlayers = nil` with no yield) |
+| Save-failed path | yes | nil (final clear) |
+| Step-7 normal cleanup | yes | nil |
+
+No path clears `activePlayers` while leaving `playerState = "invalidated"`. The D-24 guard's assumption — `activePlayers ~= nil` when `playerState == "invalidated"` — is an invariant of the state machine. **PROVEN BY CONTROL FLOW.**
+
+**Fix (Revision 18 — D-24):** Add an inline identity guard at the start of the "invalidated" cleanup branch:
+
+```lua
+if activePlayers[userId] ~= player then
+    return   -- stale PlayerRemoving; this player did not own the invalidated session
+end
+```
+
+This reuses the existing `activePlayers` table (no new state introduced). The "failed" cleanup correctly remains identity-independent (`activePlayers` is nil for failed sessions; a guard there would break cleanup permanently).
+
+**Impact of the fix on §6.3 Step 4 (deferred abandoned cleanup):**
+
+§6.3 Step 4 fires from the autosave completion handler when `playerState == "abandoned"` and `inFlightSaves == 0`. It clears `sessionTokens`, `inFlightSaves`, `playerState`. It does NOT clear `activePlayers`. This is correct because: before "abandoned" is entered (via either the D-21 "invalidated" Case B path or the drain-timeout path), `activePlayers` is always cleared in the same non-yielding block as the `playerState → "abandoned"` transition. By the time Step 4 fires, `activePlayers` is already nil. Step 4 requires no change. **PROVEN BY CONTROL FLOW.**
+
+**Impact of the fix on stale PlayerRemoving when T_C is "invalidated":**
+
+With D-24, T_A's stale `disconnectPlayer(userId, T_A_player)` hits the guard: `activePlayers[userId] == T_C_player ≠ T_A_player` → returns. T_C's session state (loadedData, sessionTokens, activePlayers, playerState) is not touched. T_C's own `PlayerRemoving` performs the cleanup when it fires. If T_C's `PlayerRemoving` never fires (platform failure), the same recovery limitation applies as the "failed" and active-session paths — the state persists until server restart.
+
+**Classification:** The gap (identity-independent "invalidated" cleanup) was PROVEN to produce correct end states in the current design. The fix is PROVEN SAFE by control flow. The residual risk (T_C's `PlayerRemoving` must fire) is PLATFORM-DEPENDENT, same as all other terminal cleanup paths.
 
 ---
 
