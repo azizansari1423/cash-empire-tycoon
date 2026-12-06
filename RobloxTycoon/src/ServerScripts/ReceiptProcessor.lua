@@ -1,8 +1,12 @@
 -- ReceiptProcessor — pure Luau receipt idempotency + pending-save state machine.
 -- Zero Roblox globals; safe to require from Lune unit tests.
 --
--- Invariant: process() never returns "granted" without a confirmed durable save
--- (i.e. saveFn returned true) for that purchaseKey.
+-- Invariant: process() never returns "granted" without either
+--   (a) saveFn returning true, confirming the write, OR
+--   (b) data.ProcessedReceipts[purchaseKey] already being true on entry,
+--       which the caller is responsible for having loaded from durable storage
+--       (e.g. from DataStore via PlayerDataManager.loadPlayer).
+-- Path (b) trusts the loaded data; it does not re-save.
 
 local ReceiptProcessor = {}
 

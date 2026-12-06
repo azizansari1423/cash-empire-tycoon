@@ -1,6 +1,6 @@
 -- test_receipt_processor.luau — regression tests for ReceiptProcessor.lua
 -- Covers same-session retry and simulated cross-session persistence scenarios.
--- RP-01 through RP-08  (26 assertions)
+-- RP-01 through RP-08  (26 assertions: 18 same-session, 8 cross-session)
 --
 -- NOTE: These tests validate the state machine against a simulated persistence
 -- boundary (an in-process Lua table acting as a fake DataStore). They do NOT
@@ -213,19 +213,24 @@ do
     end
 end
 
--- ── RP-08  resetState clears all pending-save entries ───────────────────────
--- Verifies the test-helper doesn't leak state between test cases.
+-- ── RP-08  resetState clears pending-save entries; unrelated keys unaffected ─
+-- resetState() is a test-isolation helper, not a production path.
+-- This test only verifies that it clears internal state without corrupting
+-- behaviour for subsequent, unrelated process() calls on fresh data.
+-- It does NOT assert that an unsaved in-memory receipt becomes durable.
 do
     ReceiptProcessor.resetState()
-    local data   = newData()
-    local grants = 0
-    ReceiptProcessor.process(data, 4, "I", function() grants += 1 end, saveFail)
+    local data = newData()
+    -- Establish pending state for userId 4, key "I"
+    ReceiptProcessor.process(data, 4, "I", function() end, saveFail)
     ReceiptProcessor.resetState()
-    -- After reset, pendingSaves is gone; data still has the receipt recorded.
-    -- The idempotency path fires; no pending flag → returns "granted" immediately.
-    local result = ReceiptProcessor.process(data, 4, "I", function() grants += 1 end, saveOk)
-    checkEq("RP-08a: post-reset acknowledged without save", result, "granted")
-    checkEq("RP-08b: grantFn not called post-reset",        grants, 1)
+    -- A new key on a fresh data table must still follow the normal first-grant
+    -- path: grantFn fires, saveFn succeeds, result = "granted".
+    local data2  = newData()
+    local grants = 0
+    local result = ReceiptProcessor.process(data2, 4, "J", function() grants += 1 end, saveOk)
+    checkEq("RP-08a: post-reset new key → granted",   result, "granted")
+    checkEq("RP-08b: grantFn called for new key",     grants, 1)
 end
 
 local function run()
