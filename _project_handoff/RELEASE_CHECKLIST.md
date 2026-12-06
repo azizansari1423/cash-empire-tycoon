@@ -1,6 +1,6 @@
 # RELEASE CHECKLIST — Cash Empire Tycoon
 
-**Branch:** feature/ai-collaboration-workflow  
+**Branch:** feature/production-readiness-fixes  
 **Prepared:** 2026-12-06  
 **Target:** Production Roblox experience
 

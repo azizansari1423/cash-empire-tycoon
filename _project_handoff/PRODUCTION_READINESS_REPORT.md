@@ -560,15 +560,25 @@ Luau is cooperatively scheduled. Between the idempotency check (`if data.Process
 
 The first yield is `PlayerStore.UpdateAsync` inside `savePlayer`. By that point the receipt key is already written. **Verdict: CORRECT — no race.**
 
-### A.2 Same-Session Retry Safety
+### A.2 Same-Session Retry Safety (Defect Found and Fixed)
 
-If `savePlayer` returns `false` (DataStore temporarily unavailable) and we return `NotProcessedYet`:
+**Original code defect** (reviewer-identified, 2026-12-06):
+
+If `savePlayer` returns `false` and we return `NotProcessedYet`:
 
 1. `data.ProcessedReceipts[purchaseKey]` is already `true` in memory.
-2. Roblox retries in the same session → idempotency check fires → `PurchaseGranted` without re-granting.
-3. The grant (Cash, etc.) is in `loadedData[userId]` and will be captured by the next autosave (≤60s).
+2. Roblox retries in the same session → idempotency check fires at line 60 → returns `PurchaseGranted` immediately — **without retrying the save**.
+3. The reward and receipt are in memory but not durable. A server crash at this point would lose both.
 
-**Verdict: CORRECT.**
+This means `PurchaseGranted` could be returned with no durable write confirmed.
+
+**Fix applied** (commit after reviewer feedback):
+
+Added a module-level `pendingSaves` table. The first-pass path sets `pendingSaves[uid][purchaseKey] = true` before calling `savePlayer`, and clears it only on success. The idempotency path checks `pendingSaves` before returning `PurchaseGranted`; if the flag is set, it retries `savePlayer` and returns `NotProcessedYet` on failure.
+
+Invariant now holds: **`PurchaseGranted` is never returned without a confirmed durable save.**
+
+**Verdict after fix: CORRECT.**
 
 ### A.3 Cross-Session Double-Grant (Server Crash After Grant)
 

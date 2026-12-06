@@ -47,6 +47,11 @@ function ShopHandler.checkGamepasses(player)
 end
 
 -- ── Developer Product receipts ────────────────────────────────────────────────
+-- Receipts recorded in memory but whose save has not yet been confirmed durable.
+-- On same-session retry the idempotency check fires before the save retries,
+-- so we must track these explicitly and retry the save on that path.
+local pendingSaves = {}  -- [userId] = { [purchaseKey] = true }
+
 MarketplaceService.ProcessReceipt = function(receiptInfo)
 	local player = Players:GetPlayerByUserId(receiptInfo.PlayerId)
 	if not player then return Enum.ProductPurchaseDecision.NotProcessedYet end
@@ -54,10 +59,22 @@ MarketplaceService.ProcessReceipt = function(receiptInfo)
 	local data = PlayerDataManager.getData(player)
 	if not data then return Enum.ProductPurchaseDecision.NotProcessedYet end
 
-	-- Idempotency: if already processed, acknowledge without re-granting (SE-3).
 	local purchaseKey = tostring(receiptInfo.PurchaseId)
 	data.ProcessedReceipts = data.ProcessedReceipts or {}
+
+	-- Idempotency: receipt already in memory from a prior call this session.
+	-- If its save never succeeded, the reward is in memory but not durable yet;
+	-- retry the save before acknowledging so we never return PurchaseGranted
+	-- without a confirmed durable write.
 	if data.ProcessedReceipts[purchaseKey] then
+		local uid = player.UserId
+		if pendingSaves[uid] and pendingSaves[uid][purchaseKey] then
+			local saved = PlayerDataManager.savePlayer(player)
+			if not saved then
+				return Enum.ProductPurchaseDecision.NotProcessedYet
+			end
+			pendingSaves[uid][purchaseKey] = nil
+		end
 		return Enum.ProductPurchaseDecision.PurchaseGranted
 	end
 
@@ -103,15 +120,21 @@ MarketplaceService.ProcessReceipt = function(receiptInfo)
 	local uc = ReplicatedStorage:FindFirstChild("UpdateCash")
 	if uc then uc:FireClient(player, data.Cash) end
 
-	-- Record receipt and save durably before returning PurchaseGranted (SE-3).
-	-- If save fails, return NotProcessedYet so Roblox retries; the in-memory
-	-- purchaseKey prevents double-grant on a same-session retry.
+	-- Record receipt in memory and mark it pending-save.
+	-- The pending flag ensures that if the save fails and Roblox retries in this
+	-- session, the idempotency path above will re-attempt the save rather than
+	-- returning PurchaseGranted without a durable write (SE-3).
+	local uid = player.UserId
 	data.ProcessedReceipts[purchaseKey] = true
+	pendingSaves[uid] = pendingSaves[uid] or {}
+	pendingSaves[uid][purchaseKey] = true
+
 	local saved = PlayerDataManager.savePlayer(player)
 	if not saved then
 		return Enum.ProductPurchaseDecision.NotProcessedYet
 	end
 
+	pendingSaves[uid][purchaseKey] = nil
 	return Enum.ProductPurchaseDecision.PurchaseGranted
 end
 
@@ -141,7 +164,9 @@ refreshRemote.OnServerEvent:Connect(function(player)
 end)
 
 Players.PlayerRemoving:Connect(function(player)
-	refreshCooldowns[player.UserId] = nil
+	local uid = player.UserId
+	refreshCooldowns[uid] = nil
+	pendingSaves[uid]     = nil
 end)
 
 return ShopHandler
