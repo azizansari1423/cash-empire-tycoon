@@ -80,7 +80,28 @@
 | mergeWithDefaults | MW-14a | Boolean false in savedData not treated as nil | PASS |
 | mergeWithDefaults | MW-14b | Gamepasses.VIP = false in savedData preserved | PASS |
 
-**TOTAL: 63/63 PASS**
+| receiptProcessor | RP-01a | First save succeeds — result = granted | PASS |
+| receiptProcessor | RP-01b | grantFn called exactly once | PASS |
+| receiptProcessor | RP-01c | Receipt recorded in data | PASS |
+| receiptProcessor | RP-02a | First save fails — result = not_yet | PASS |
+| receiptProcessor | RP-02b | grantFn still called once | PASS |
+| receiptProcessor | RP-02c | Receipt in memory despite failed save | PASS |
+| receiptProcessor | RP-03a | Retry save success → granted | PASS |
+| receiptProcessor | RP-03b | grantFn NOT called again on retry | PASS |
+| receiptProcessor | RP-04a | Second retry not_yet when save fails | PASS |
+| receiptProcessor | RP-04b | Third retry granted when save succeeds | PASS |
+| receiptProcessor | RP-04c | grantFn called exactly once across retries | PASS |
+| receiptProcessor | RP-05a | Already-recorded receipt → granted | PASS |
+| receiptProcessor | RP-05b | grantFn NOT called for known receipt | PASS |
+| receiptProcessor | RP-06a | Two receipts: G succeeds independently | PASS |
+| receiptProcessor | RP-06b | Two receipts: F retry also succeeds | PASS |
+| receiptProcessor | RP-06c | Total grants across both receipts = 2 | PASS |
+| receiptProcessor | RP-07a | Post-clearPlayer retry → granted | PASS |
+| receiptProcessor | RP-07b | grantFn NOT called after clearPlayer | PASS |
+| receiptProcessor | RP-08a | Post-resetState acknowledged without save | PASS |
+| receiptProcessor | RP-08b | grantFn not called post-resetState | PASS |
+
+**TOTAL: 83/83 PASS**
 
 ---
 
@@ -135,8 +156,8 @@
 
 | Category | Tests | Passed | Failed | Blocked | Not Tested |
 |----------|-------|--------|--------|---------|-----------|
-| Lune unit tests | 63 | 63 | 0 | 0 | 0 |
+| Lune unit tests | 83 | 83 | 0 | 0 | 0 |
 | Studio DataStore tests | 44 | 0 | 0 | 44 | 0 |
 | Manual integration | 6 | 0 | 0 | 0 | 6 |
 | Multiplayer | 4 | 0 | 0 | 0 | 4 |
-| **TOTAL** | **117** | **63** | **0** | **44** | **10** |
+| **TOTAL** | **137** | **83** | **0** | **44** | **10** |

@@ -30,6 +30,9 @@
       "DataManagerCore": {
         "$path": "src/ServerScripts/DataManagerCore.lua"
       },
+      "ReceiptProcessor": {
+        "$path": "src/ServerScripts/ReceiptProcessor.lua"
+      },
       "ShopHandler": {
         "$path": "src/ServerScripts/ShopHandler.lua"
       },

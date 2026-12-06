@@ -4,7 +4,8 @@ local MarketplaceService = game:GetService("MarketplaceService")
 local Players            = game:GetService("Players")
 local ServerStorage      = game:GetService("ServerStorage")
 
-local PlayerDataManager = require(ServerStorage:WaitForChild("PlayerDataManager"))
+local PlayerDataManager  = require(ServerStorage:WaitForChild("PlayerDataManager"))
+local ReceiptProcessor   = require(ServerStorage:WaitForChild("ReceiptProcessor"))
 
 -- ── Gamepass IDs ─────────────────────────────────────────────────────────────
 local GAMEPASS_IDS = {
@@ -47,11 +48,6 @@ function ShopHandler.checkGamepasses(player)
 end
 
 -- ── Developer Product receipts ────────────────────────────────────────────────
--- Receipts recorded in memory but whose save has not yet been confirmed durable.
--- On same-session retry the idempotency check fires before the save retries,
--- so we must track these explicitly and retry the save on that path.
-local pendingSaves = {}  -- [userId] = { [purchaseKey] = true }
-
 MarketplaceService.ProcessReceipt = function(receiptInfo)
 	local player = Players:GetPlayerByUserId(receiptInfo.PlayerId)
 	if not player then return Enum.ProductPurchaseDecision.NotProcessedYet end
@@ -59,83 +55,49 @@ MarketplaceService.ProcessReceipt = function(receiptInfo)
 	local data = PlayerDataManager.getData(player)
 	if not data then return Enum.ProductPurchaseDecision.NotProcessedYet end
 
+	local pid         = receiptInfo.ProductId
 	local purchaseKey = tostring(receiptInfo.PurchaseId)
-	data.ProcessedReceipts = data.ProcessedReceipts or {}
+	local uid         = player.UserId
 
-	-- Idempotency: receipt already in memory from a prior call this session.
-	-- If its save never succeeded, the reward is in memory but not durable yet;
-	-- retry the save before acknowledging so we never return PurchaseGranted
-	-- without a confirmed durable write.
-	if data.ProcessedReceipts[purchaseKey] then
-		local uid = player.UserId
-		if pendingSaves[uid] and pendingSaves[uid][purchaseKey] then
-			local saved = PlayerDataManager.savePlayer(player)
-			if not saved then
-				return Enum.ProductPurchaseDecision.NotProcessedYet
-			end
-			pendingSaves[uid][purchaseKey] = nil
+	-- Reject unknown products (all IDs still zero) unless already recorded.
+	-- ReceiptProcessor handles idempotency for already-recorded receipts.
+	local function isKnown(id) return id ~= 0 and pid == id end
+	local alreadyRecorded = data.ProcessedReceipts and data.ProcessedReceipts[purchaseKey]
+	if not alreadyRecorded
+		and not isKnown(DEVPRODUCT_IDS.Cash10k)
+		and not isKnown(DEVPRODUCT_IDS.Cash100k)
+		and not isKnown(DEVPRODUCT_IDS.ServerBoost2x)
+		and not isKnown(DEVPRODUCT_IDS.InstantRebirth)
+	then
+		return Enum.ProductPurchaseDecision.NotProcessedYet
+	end
+
+	-- grantFn is called by ReceiptProcessor exactly once per purchaseKey.
+	local function grantFn()
+		if isKnown(DEVPRODUCT_IDS.Cash10k) then
+			PlayerDataManager.addCash(player, 10000)
+			if ShopHandler.OnProductPurchased then ShopHandler.OnProductPurchased(player, "Cash10k", 10000) end
+		elseif isKnown(DEVPRODUCT_IDS.Cash100k) then
+			PlayerDataManager.addCash(player, 100000)
+			if ShopHandler.OnProductPurchased then ShopHandler.OnProductPurchased(player, "Cash100k", 100000) end
+		elseif isKnown(DEVPRODUCT_IDS.ServerBoost2x) then
+			if ShopHandler.OnProductPurchased then ShopHandler.OnProductPurchased(player, "ServerBoost2x", 900) end
+		elseif isKnown(DEVPRODUCT_IDS.InstantRebirth) then
+			if ShopHandler.OnProductPurchased then ShopHandler.OnProductPurchased(player, "InstantRebirth", 0) end
 		end
+	end
+
+	local result = ReceiptProcessor.process(data, uid, purchaseKey, grantFn, function()
+		return PlayerDataManager.savePlayer(player)
+	end)
+
+	if result == "granted" then
+		local uc = ReplicatedStorage:FindFirstChild("UpdateCash")
+		if uc then uc:FireClient(player, data.Cash) end
 		return Enum.ProductPurchaseDecision.PurchaseGranted
 	end
 
-	local pid = receiptInfo.ProductId
-	local fulfilled = false
-
-	local function tryProduct(configId, action)
-		if configId ~= 0 and pid == configId then
-			action(); fulfilled = true
-		end
-	end
-
-	tryProduct(DEVPRODUCT_IDS.Cash10k, function()
-		PlayerDataManager.addCash(player, 10000)
-		if ShopHandler.OnProductPurchased then
-			ShopHandler.OnProductPurchased(player, "Cash10k", 10000)
-		end
-	end)
-
-	tryProduct(DEVPRODUCT_IDS.Cash100k, function()
-		PlayerDataManager.addCash(player, 100000)
-		if ShopHandler.OnProductPurchased then
-			ShopHandler.OnProductPurchased(player, "Cash100k", 100000)
-		end
-	end)
-
-	tryProduct(DEVPRODUCT_IDS.ServerBoost2x, function()
-		if ShopHandler.OnProductPurchased then
-			ShopHandler.OnProductPurchased(player, "ServerBoost2x", 900)
-		end
-	end)
-
-	tryProduct(DEVPRODUCT_IDS.InstantRebirth, function()
-		if ShopHandler.OnProductPurchased then
-			ShopHandler.OnProductPurchased(player, "InstantRebirth", 0)
-		end
-	end)
-
-	if not fulfilled then
-		return Enum.ProductPurchaseDecision.NotProcessedYet
-	end
-
-	local uc = ReplicatedStorage:FindFirstChild("UpdateCash")
-	if uc then uc:FireClient(player, data.Cash) end
-
-	-- Record receipt in memory and mark it pending-save.
-	-- The pending flag ensures that if the save fails and Roblox retries in this
-	-- session, the idempotency path above will re-attempt the save rather than
-	-- returning PurchaseGranted without a durable write (SE-3).
-	local uid = player.UserId
-	data.ProcessedReceipts[purchaseKey] = true
-	pendingSaves[uid] = pendingSaves[uid] or {}
-	pendingSaves[uid][purchaseKey] = true
-
-	local saved = PlayerDataManager.savePlayer(player)
-	if not saved then
-		return Enum.ProductPurchaseDecision.NotProcessedYet
-	end
-
-	pendingSaves[uid][purchaseKey] = nil
-	return Enum.ProductPurchaseDecision.PurchaseGranted
+	return Enum.ProductPurchaseDecision.NotProcessedYet
 end
 
 -- ── Ensure shared RemoteEvents exist ─────────────────────────────────────────
@@ -166,7 +128,7 @@ end)
 Players.PlayerRemoving:Connect(function(player)
 	local uid = player.UserId
 	refreshCooldowns[uid] = nil
-	pendingSaves[uid]     = nil
+	ReceiptProcessor.clearPlayer(uid)
 end)
 
 return ShopHandler

@@ -5,9 +5,10 @@
 local process = require("@lune/process")
 
 local suites = {
-	{ name = "deepCopy",          module = require("./test_deepcopy")          },
-	{ name = "makeDefaultData",   module = require("./test_make_default_data") },
-	{ name = "mergeWithDefaults", module = require("./test_merge_defaults")    },
+	{ name = "deepCopy",          module = require("./test_deepcopy")           },
+	{ name = "makeDefaultData",   module = require("./test_make_default_data")  },
+	{ name = "mergeWithDefaults", module = require("./test_merge_defaults")     },
+	{ name = "receiptProcessor",  module = require("./test_receipt_processor")  },
 }
 
 local totalPassed = 0

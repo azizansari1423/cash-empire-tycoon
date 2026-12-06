@@ -82,8 +82,8 @@ if ($lune_test_exit -ne 0) {
 # -- Summary ------------------------------------------------------------------
 Write-Host "=== All local unit tests passed. ==="
 Write-Host ""
-Write-Host "Coverage: deepCopy (15), makeDefaultData (22), mergeWithDefaults (26) = 63 assertions"
-Write-Host "Module:   DataManagerCore.lua (production module, same file PlayerDataManager requires)"
+Write-Host "Coverage: deepCopy (15), makeDefaultData (22), mergeWithDefaults (26), receiptProcessor (20) = 83 assertions"
+Write-Host "Modules:  DataManagerCore.lua, ReceiptProcessor.lua (production modules)"
 Write-Host ""
 Write-Host "Not covered locally (Studio required):"
 Write-Host "  T-stage1-01    module load, API surface check, manual inspection checklist"
